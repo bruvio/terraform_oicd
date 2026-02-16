@@ -1,0 +1,2 @@
+bucket         = "terraform-state-bucket-123456789"
+dynamodb_table = "terraform-lock-123456789"

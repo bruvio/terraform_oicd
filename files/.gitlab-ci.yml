@@ -1,0 +1,128 @@
+################################################################################
+# .gitlab-ci.yml — Terraform pipeline with OIDC auth to AWS
+#
+# HOW IT WORKS (vs GitHub Actions):
+#
+#   GitHub: The configure-aws-credentials action handles the token exchange
+#           automatically. You just set role-to-assume and you're done.
+#
+#   GitLab: You declare id_tokens to get a JWT injected into the job,
+#           then manually call `aws sts assume-role-with-web-identity`
+#           to exchange it for temporary AWS creds. More steps, same result.
+#
+# SETUP:
+#   1. Apply the gitlab-oidc.tf to create the OIDC provider and roles
+#   2. In GitLab → Settings → CI/CD → Variables, add:
+#        PLAN_ROLE_ARN  = arn:aws:iam::123456789012:role/gitlab-actions-plan
+#        APPLY_ROLE_ARN = arn:aws:iam::123456789012:role/gitlab-actions-apply
+#        AWS_REGION     = us-east-1
+#   3. Push this file to your repo
+################################################################################
+
+variables:
+  TF_DIR: terraform  # adjust to your terraform directory
+
+stages:
+  - lint
+  - plan
+  - apply
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Hidden job template: OIDC auth
+#
+# This is the key piece. Any job that extends .aws_oidc_auth gets:
+#   1. A GitLab-signed JWT via id_tokens
+#   2. Temporary AWS creds via assume-role-with-web-identity
+#
+# The id_tokens block tells GitLab to inject a signed OIDC token into the
+# job as the variable GITLAB_OIDC_TOKEN. The "aud" must match the
+# client_id_list in your OIDC provider (https://gitlab.com).
+# ─────────────────────────────────────────────────────────────────────────────
+
+.aws_oidc_auth:
+  image: hashicorp/terraform:latest
+  id_tokens:
+    GITLAB_OIDC_TOKEN:
+      aud: https://gitlab.com  # must match client_id_list in the OIDC provider
+  before_script:
+    - apk add --no-cache aws-cli jq
+    # Exchange the GitLab JWT for temporary AWS credentials
+    - |
+      CREDS=$(aws sts assume-role-with-web-identity \
+        --role-arn "${ROLE_ARN}" \
+        --role-session-name "gitlab-ci-${CI_JOB_ID}" \
+        --web-identity-token "${GITLAB_OIDC_TOKEN}" \
+        --region "${AWS_REGION}" \
+        --duration-seconds 3600 \
+        --output json)
+    - export AWS_ACCESS_KEY_ID=$(echo $CREDS | jq -r '.Credentials.AccessKeyId')
+    - export AWS_SECRET_ACCESS_KEY=$(echo $CREDS | jq -r '.Credentials.SecretAccessKey')
+    - export AWS_SESSION_TOKEN=$(echo $CREDS | jq -r '.Credentials.SessionToken')
+    # Verify it worked
+    - aws sts get-caller-identity
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Lint jobs (no AWS auth needed)
+# ─────────────────────────────────────────────────────────────────────────────
+
+terraform-fmt:
+  stage: lint
+  image: hashicorp/terraform:latest
+  script:
+    - terraform fmt -check -recursive
+
+ruff:
+  stage: lint
+  image: python:3.12-slim
+  script:
+    - pip install ruff
+    - ruff check .
+    - ruff format --check .
+
+pytest:
+  stage: lint
+  image: python:3.12-slim
+  script:
+    - pip install -r requirements.txt pytest
+    - pytest -v
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Plan — runs on merge requests, uses read-only role
+# ─────────────────────────────────────────────────────────────────────────────
+
+terraform-plan:
+  stage: plan
+  extends: .aws_oidc_auth
+  variables:
+    ROLE_ARN: ${PLAN_ROLE_ARN}  # read-only role
+  script:
+    - cd ${TF_DIR}
+    - terraform init
+    - terraform validate
+    - terraform plan -no-color -out=tfplan
+  artifacts:
+    paths:
+      - ${TF_DIR}/tfplan
+    expire_in: 1 hour
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Apply — runs only on merge to main, uses write role
+# ─────────────────────────────────────────────────────────────────────────────
+
+terraform-apply:
+  stage: apply
+  extends: .aws_oidc_auth
+  variables:
+    ROLE_ARN: ${APPLY_ROLE_ARN}  # write role
+  script:
+    - cd ${TF_DIR}
+    - terraform init
+    - terraform apply -auto-approve
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      when: manual  # require manual click to apply — safety gate
+  needs:
+    - terraform-plan
